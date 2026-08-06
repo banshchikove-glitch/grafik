@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>График ТО</title>
+<script src="//api.bitrix24.com/api/v1/"></script>
+<style>
+  :root{
+    --graphite:#3A3A3C; --line:#D9D9D9; --bold:#595959;
+    --weekend:#EFEFEF; --head:#6F9B7B; --headwk:#AECFA8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:13px/1.35 Arial,Helvetica,sans-serif;color:#222;background:#fff}
+  header{display:flex;align-items:center;gap:14px;padding:10px 14px;border-bottom:2px solid var(--bold);position:sticky;top:0;background:#fff;z-index:30}
+  h1{font-size:16px;margin:0;font-weight:700}
+  button{font:inherit;padding:5px 12px;border:1px solid var(--bold);background:#fff;border-radius:4px;cursor:pointer}
+  button:hover{background:#f2f2f2}
+  #month{font-weight:700;min-width:170px;text-align:center}
+  #note{margin-left:auto;color:#808080;font-size:12px}
+  #wrap{overflow:auto;max-height:calc(100vh - 52px)}
+  table{border-collapse:separate;border-spacing:0;font-size:12px}
+  th,td{border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:3px 6px;white-space:nowrap}
+  thead th{background:var(--head);color:#fff;position:sticky;top:0;z-index:20;text-align:center;font-weight:700}
+  thead th.wk{background:var(--headwk);color:#222}
+  thead th.fix{background:var(--graphite)}
+  td.day,th.day{width:34px;min-width:34px;text-align:center;font-weight:700}
+  td.wk{background:var(--weekend)}
+  .fix{position:sticky;z-index:10;background:#fff}
+  .c0{left:0;min-width:34px;text-align:center;color:#808080}
+  .c1{left:34px;min-width:150px}
+  .c2{left:184px;min-width:290px;border-right:2px solid var(--bold)}
+  thead th.c2{border-right:2px solid var(--bold)}
+  tr.grp td{background:var(--graphite);color:#fff;font-weight:700;position:sticky;left:0;padding:5px 8px}
+  tr.grp{border-top:2px solid var(--bold)}
+  td.cnt{text-align:center;font-weight:700;border-right:2px solid var(--bold)}
+  th.cnt{border-right:2px solid var(--bold)}
+  tfoot td{background:#F2F2F2;font-weight:700;text-align:center;border-top:2px solid var(--bold);position:sticky;bottom:0}
+  tfoot td.fix{background:#F2F2F2;text-align:left}
+  .mark{display:inline-block;padding:1px 3px;border-radius:3px;background:#E8F0E6}
+  #load{padding:26px;text-align:center;color:#808080}
+  #err{padding:16px;color:#9C0006;background:#FBD9D3;display:none;white-space:pre-wrap}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>График проведения ТО</h1>
+  <button id="prev">← назад</button>
+  <span id="month"></span>
+  <button id="next">вперёд →</button>
+  <button id="reload">Обновить</button>
+  <span id="note"></span>
+</header>
+
+<div id="err"></div>
+<div id="load">Читаю данные из портала…</div>
+<div id="wrap"><table id="tbl"></table></div>
+
+<script>
+const PROJECTS = 1046, VISITS = 1042;
+const T_PLAN = 'ПЛАНОВАЯ ДАТА ВЫЕЗДА';
+const T_TECH = 'ТЕХНИК. С КЕМ ЕЗДИЛ';
+const T_RESP = 'ОТВЕТСТВЕННЫЙ ЗА ОБЪЕКТ';
+const T_DIR  = 'НАПРАВЛЕНИЕ, РАЙОН ОБЛАСТИ ИЛИ ГОРОДА (ПО ДОГОВОРУ)';
+const MONTHS = ['январь','февраль','март','апрель','май','июнь',
+                'июль','август','сентябрь','октябрь','ноябрь','декабрь'];
+const WD = ['вс','пн','вт','ср','чт','пт','сб'];
+
+let cur = new Date();
+let cache = null;
+
+const norm = s => String(s||'').replace(/\s+/g,' ').trim().toUpperCase().replace(/Ё/g,'Е');
+
+function call(method, params){
+  return new Promise((res, rej) => {
+    BX24.callMethod(method, params||{}, r => r.error() ? rej(r.error()) : res(r.data()));
+  });
+}
+
+async function page(method, params){
+  let out = [], start = 0;
+  for(;;){
+    const d = await call(method, Object.assign({start}, params||{}));
+    const items = d.items || d;
+    if(!items || !items.length) break;
+    out = out.concat(items);
+    if(items.length < 50) break;
+    start += 50;
+  }
+  return out;
+}
+
+function codeByTitle(fields, title){
+  const key = norm(title);
+  for(const c in fields) if(norm(fields[c].title) === key) return c;
+  for(const c in fields) if(norm(fields[c].title).replace(/ /g,'').includes(key.replace(/ /g,''))) return c;
+  return null;
+}
+
+function initials(u){
+  const a = (u.LAST_NAME||'').trim(), b = (u.NAME||'').trim();
+  return ((a[0]||'') + (b[0]||'')).toUpperCase();
+}
+
+async function load(){
+  document.getElementById('load').style.display = 'block';
+  const vf = await call('crm.item.fields', {entityTypeId: VISITS});
+  const pf = await call('crm.item.fields', {entityTypeId: PROJECTS});
+  const V = vf.fields || vf, P = pf.fields || pf;
+
+  const cPlan = codeByTitle(V, T_PLAN), cTech = codeByTitle(V, T_TECH);
+  const cResp = codeByTitle(P, T_RESP), cDir = codeByTitle(P, T_DIR);
+  const parent = 'parentId' + PROJECTS;
+
+  const [projects, visits, users] = await Promise.all([
+    page('crm.item.list', {entityTypeId: PROJECTS}),
+    page('crm.item.list', {entityTypeId: VISITS}),
+    page('user.get', {FILTER:{ACTIVE:'Y'}})
+  ]);
+
+  const who = {};
+  users.forEach(u => who[String(u.ID)] = {code: initials(u), name: (u.LAST_NAME||'')+' '+(u.NAME||'')});
+
+  cache = {projects, visits, who, cPlan, cTech, cResp, cDir, parent};
+  document.getElementById('load').style.display = 'none';
+  draw();
+}
+
+function draw(){
+  if(!cache) return;
+  const {projects, visits, who, cPlan, cTech, cResp, cDir, parent} = cache;
+  const y = cur.getFullYear(), m = cur.getMonth();
+  document.getElementById('month').textContent = MONTHS[m] + ' ' + y;
+  const days = new Date(y, m+1, 0).getDate();
+
+  // выезды месяца: проект -> день -> коды
+  const grid = {};
+  let total = 0;
+  visits.forEach(v => {
+    const d = String(v[cPlan]||'').slice(0,10);
+    if(!d) return;
+    const dt = new Date(d);
+    if(dt.getFullYear() !== y || dt.getMonth() !== m) return;
+    const pid = String(v[parent]||'');
+    if(!pid) return;
+    let t = v[cTech];
+    if(!Array.isArray(t)) t = t ? [t] : [];
+    const codes = [];
+    const r = String(v.assignedById||'');
+    (grid[pid] = grid[pid] || {});
+    const day = dt.getDate();
+    const resp = who[String(v.assignedById)] ? '' : '';
+    const tech = t.map(x => (who[String(x)]||{}).code).filter(Boolean);
+    const own  = (who[String(v.assignedById)]||{}).code || '';
+    const cell = [own].concat(tech).filter(Boolean).join('/');
+    grid[pid][day] = cell || '•';
+    total++;
+  });
+
+  // группировка проектов по ответственному
+  const byGroup = {};
+  projects.forEach(p => {
+    const g = (who[String(p[cResp])]||{}).name || 'Без ответственного';
+    (byGroup[g] = byGroup[g] || []).push(p);
+  });
+  const groups = Object.keys(byGroup).sort();
+
+  let h = '<thead><tr>' +
+    '<th class="fix c0">№</th><th class="fix c1">Направление</th>' +
+    '<th class="fix c2">Наименование объекта</th><th class="cnt">Выездов</th>';
+  for(let d=1; d<=days; d++){
+    const dt = new Date(y, m, d), wk = dt.getDay()===0 || dt.getDay()===6;
+    h += `<th class="day${wk?' wk':''}">${d}<br>${WD[dt.getDay()]}</th>`;
+  }
+  h += '</tr></thead><tbody>';
+
+  let n = 0;
+  groups.forEach(g => {
+    h += `<tr class="grp"><td colspan="${days+4}">${g} — объектов ${byGroup[g].length}</td></tr>`;
+    byGroup[g]
+      .sort((a,b) => String(a.title).localeCompare(String(b.title),'ru'))
+      .forEach(p => {
+        n++;
+        const row = grid[String(p.id)] || {};
+        const cnt = Object.keys(row).length;
+        h += `<tr><td class="fix c0">${n}</td>` +
+             `<td class="fix c1">${p[cDir]||''}</td>` +
+             `<td class="fix c2">${p.title||''}</td>` +
+             `<td class="cnt">${cnt||''}</td>`;
+        for(let d=1; d<=days; d++){
+          const dt = new Date(y, m, d), wk = dt.getDay()===0 || dt.getDay()===6;
+          const v = row[d];
+          h += `<td class="day${wk?' wk':''}">${v ? '<span class="mark">'+v+'</span>' : ''}</td>`;
+        }
+        h += '</tr>';
+      });
+  });
+  h += '</tbody><tfoot><tr><td class="fix c0"></td><td class="fix c1"></td>' +
+       `<td class="fix c2">Итого выездов за месяц</td><td class="cnt">${total}</td>`;
+  for(let d=1; d<=days; d++){
+    let c = 0;
+    for(const pid in grid) if(grid[pid][d]) c++;
+    h += `<td class="day">${c||''}</td>`;
+  }
+  h += '</tr></tfoot>';
+
+  document.getElementById('tbl').innerHTML = h;
+  document.getElementById('note').textContent =
+    `объектов ${projects.length}, выездов в месяце ${total}`;
+}
+
+function shift(k){ cur = new Date(cur.getFullYear(), cur.getMonth()+k, 1); draw(); }
+document.getElementById('prev').onclick = () => shift(-1);
+document.getElementById('next').onclick = () => shift(1);
+document.getElementById('reload').onclick = () => load().catch(fail);
+
+function fail(e){
+  document.getElementById('load').style.display = 'none';
+  const box = document.getElementById('err');
+  box.style.display = 'block';
+  box.textContent = 'Не удалось прочитать данные из портала.\n\n' +
+    (e && (e.ex ? JSON.stringify(e.ex) : (e.message || JSON.stringify(e))));
+}
+
+if(typeof BX24 === 'undefined'){
+  document.getElementById('load').style.display = 'none';
+  document.getElementById('err').style.display = 'block';
+  document.getElementById('err').textContent =
+    'Эта страница работает только внутри Битрикс24. Откройте её через пункт меню в портале.';
+}else{
+  BX24.init(() => { BX24.fitWindow(); load().catch(fail); });
+}
+</script>
+</body>
+</html>
